@@ -39,6 +39,7 @@ jobs:
           git config --global user.email "ci@example.com"
           repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8650 -m oneplus_ace3_pro_b.xml --depth=1
           repo sync -c --no-tags --no-clone-bundle -j8
+          ln -sfn ../vendor "$HOME/sm8650/kernel_platform/vendor"
           rm -rf .repo/project-objects .repo/projects
           df -h
 
