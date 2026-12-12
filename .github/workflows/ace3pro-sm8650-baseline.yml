@@ -1,0 +1,103 @@
+name: Ace3Pro SM8650 Baseline & ABI Check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ace3pro-sm8650-baseline.yml'
+      - 'port/ace3pro/**'
+
+jobs:
+  sm8650-baseline:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout OPAirDrop port repo
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install repo & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-pip git-lfs bc bison flex libssl-dev cpio rsync unzip curl
+          mkdir -p ~/.local/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.local/bin/repo
+          chmod +x ~/.local/bin/repo
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Sync OnePlusOSS SM8650 (Ace 3 Pro) kernel tree
+        run: |
+          mkdir -p "$HOME/sm8650"
+          cd "$HOME/sm8650"
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.com"
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8650 -m oneplus_ace3_pro_b.xml --depth=1
+          repo sync -c --no-tags --no-clone-bundle -j8
+          rm -rf .repo/project-objects .repo/projects
+          df -h
+
+      - name: Probe Bazel targets & build stock qca_cld3_kiwi_v2.ko
+        run: |
+          cd "$HOME/sm8650/kernel_platform"
+          ./tools/bazel query '//vendor/qcom/opensource/wlan/qcacld-3.0:*kiwi-v2*' | tee "$GITHUB_WORKSPACE/kiwi_targets.txt"
+          TARGET=$(grep -E 'pineapple_(gki|perf)_kiwi-v2_modules_dist$' "$GITHUB_WORKSPACE/kiwi_targets.txt" | head -n 1)
+          echo "SELECTED_TARGET=$TARGET"
+          test -n "$TARGET"
+          mkdir -p "$HOME/sm8650/baseline-wlan"
+          ./tools/bazel run \
+            --jobs=4 --make_jobs=4 \
+            --//msm-kernel:skip_abi=true --//msm-kernel:skip_abl=true \
+            --config=stamp --user_kmi_symbol_lists=//msm-kernel:android/abi_gki_aarch64_qcom \
+            --incompatible_sandbox_hermetic_tmp=false --nozstd_dwarf_compression \
+            "$TARGET" -- --dist_dir="$HOME/sm8650/baseline-wlan"
+          ls -lh "$HOME/sm8650/baseline-wlan/"
+
+      - name: Compare built qca_cld3_kiwi_v2.ko against Ace 3 Pro stock ABI
+        continue-on-error: true
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          python3 "$GITHUB_WORKSPACE/port/ace3pro/compare_ko_abi.py" \
+            --stock-json "$GITHUB_WORKSPACE/port/ace3pro/ace3pro_stock_abi.json" \
+            --stock-name "qca_cld3_kiwi_v2.ko" \
+            --candidate "$HOME/sm8650/baseline-wlan/qca_cld3_kiwi_v2.ko" \
+            --out "$GITHUB_WORKSPACE/artifacts/abi_baseline_report.json"
+
+      - name: Audit OPAirDrop driver overlay paths on SM8650
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          python3 -c '
+          import json, pathlib
+          root = pathlib.Path.home() / "sm8650"
+          smap = json.loads(pathlib.Path("kernel/source/source-map.json").read_text())
+          ok, miss, skipped = 0, [], 0
+          for src, meta in smap.items():
+              dst = meta.get("kernel_path") if isinstance(meta, dict) else meta
+              if not dst:
+                  skipped += 1
+                  continue
+              p = root / dst
+              if p.exists(): ok += 1
+              else: miss.append((src, dst))
+          print(f"source-map entries: total={len(smap)} exists={ok} missing={len(miss)} host_only={skipped}")
+          for s, d in miss:
+              print("  MISS:", s, "->", d)
+          ' | tee "$GITHUB_WORKSPACE/artifacts/source_map_audit.txt"
+
+      - name: Strip baseline module and upload artifacts
+        run: |
+          STRIP=$(find "$HOME/sm8650/kernel_platform/prebuilts/clang/host/linux-x86" -path "*/bin/llvm-strip" -executable | head -n 1)
+          cp "$HOME/sm8650/baseline-wlan/qca_cld3_kiwi_v2.ko" "$GITHUB_WORKSPACE/artifacts/qca_cld3_kiwi_v2_baseline.ko"
+          "$STRIP" --strip-debug "$GITHUB_WORKSPACE/artifacts/qca_cld3_kiwi_v2_baseline.ko"
+          ls -lh "$GITHUB_WORKSPACE/artifacts/"
+
+      - name: Upload Stage 1 report and stripped baseline module
+        uses: actions/upload-artifact@v4
+        with:
+          name: ace3pro-sm8650-stage1
+          path: artifacts/
